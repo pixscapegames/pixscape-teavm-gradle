@@ -39,6 +39,7 @@ Use a clean game to resolve both the marker and the implementation from the extr
 4. Only after these checks, run the following in a fresh release location.
 
 ~~~powershell
+$lab = Join-Path $env:TEMP ("pixscape-release-" + [guid]::NewGuid().ToString("N"))
 $flags = @('-PbundleMode=release', "-PbundleDir=$lab\bundles", "-PsigningFingerprint=$fingerprint", '-PconfirmRelease=pixscape-teavm-gradle-0.1.0')
 .\gradlew.bat centralBundleZip @flags
 if ($LASTEXITCODE -ne 0) { throw 'Release preparation failed' }

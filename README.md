@@ -2,7 +2,7 @@
 
 This Gradle plugin loads the Artemis discovery rules shipped in the Pixscape Web JAR. The rules discover game types from bytecode and configure TeaVM before JavaScript and WasmGC compilation. The plugin does nothing in projects without gdx-teavm.
 
-**0.1.0 is a local release candidate.** The examples use the proposed public coordinates. Until publication, use the [local file repository](RELEASE.md) for plugin resolution.
+**For local development and release instructions, see [RELEASE.md](RELEASE.md).** The examples use the proposed public coordinates. Until publication, use the [local file repository](RELEASE.md) for plugin resolution.
 
 ## Add it to a game
 
