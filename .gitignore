@@ -1,0 +1,16 @@
+.gradle/
+build/
+.idea/
+*.iml
+out/
+*.asc
+*.key
+.gnupg/
+local.properties
+*.gpg
+*.kbx
+*.rev
+private-keys-v1.d/
+*.zip
+.DS_Store
+Thumbs.db

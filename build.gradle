@@ -1,0 +1,98 @@
+plugins {
+    id 'groovy'
+    id 'java-gradle-plugin'
+    id 'maven-publish'
+}
+
+group = 'games.pixscape'
+version = '0.1.0'
+description = 'Loads Pixscape Runtime discovery rules for gdx-teavm games.'
+
+repositories {
+    mavenCentral()
+}
+
+java {
+    toolchain.languageVersion = JavaLanguageVersion.of(21)
+    withSourcesJar()
+    withJavadocJar()
+}
+
+dependencies {
+    testImplementation gradleTestKit()
+    testImplementation 'junit:junit:4.13.2'
+}
+
+test {
+    useJUnit()
+    maxParallelForks = 1
+}
+
+gradlePlugin {
+    plugins {
+        pixscapeTeaVM {
+            id = 'games.pixscape.teavm'
+            implementationClass = 'games.pixscape.PixscapeTeaVMPlugin'
+            displayName = 'Pixscape TeaVM Gradle Plugin'
+            description = project.description
+        }
+    }
+}
+
+tasks.withType(AbstractArchiveTask).configureEach {
+    reproducibleFileOrder = true
+    preserveFileTimestamps = false
+    includeEmptyDirs = false
+}
+
+tasks.named('groovydoc') {
+    groovyClasspath = configurations.compileClasspath
+    noTimestamp = true
+    noVersionStamp = true
+    windowTitle = 'Pixscape TeaVM Gradle Plugin'
+}
+
+tasks.named('javadocJar') {
+    from tasks.named('groovydoc')
+}
+
+tasks.withType(Jar).configureEach {
+    from('LICENSE') { into 'META-INF' }
+}
+
+def site = providers.gradleProperty('sourceRepository').getOrElse('https://pixscape.games')
+publishing {
+    publications.withType(MavenPublication).configureEach { publication ->
+        pom {
+            name = publication.name == 'pluginMaven' ? 'Pixscape TeaVM Gradle Plugin' : 'Pixscape TeaVM Plugin Marker'
+            description = project.description
+            url = site
+            licenses {
+                license {
+                    name = 'Apache License, Version 2.0'
+                    url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
+                }
+            }
+            developers {
+                developer {
+                    id = 'laurent'
+                    name = 'Laurent'
+                    url = 'https://github.com/lrobbens'
+                }
+            }
+            if (site.startsWith('https://github.com/')) scm {
+                url = site
+                connection = "scm:git:${site}.git"
+                developerConnection = "scm:git:ssh://git@github.com/${site.substring('https://github.com/'.length())}.git"
+            }
+        }
+    }
+    repositories {
+        maven {
+            name = 'development'
+            url = file(providers.gradleProperty('developmentDir').getOrElse('build/development'))
+        }
+    }
+}
+
+apply from: 'gradle/central.gradle'

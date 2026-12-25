@@ -1,0 +1,178 @@
+import java.nio.file.Files
+import java.nio.file.StandardOpenOption
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
+import groovy.json.JsonSlurper
+import groovy.xml.XmlSlurper
+
+// Local files only. Normal build and development publication never invoke GPG.
+def mode = providers.gradleProperty('bundleMode').orNull
+def rehearsal = mode == 'rehearsal'
+def release = project.version.toString()
+def module = project.name
+def base = file(providers.gradleProperty('bundleDir').getOrElse('build/bundles'))
+def target = new File(base, (rehearsal ? 'TEST-ONLY-' : 'release-') + release)
+def staging = new File(target, 'repository')
+def output = new File(target, "$module-$release-" + (rehearsal ? 'TEST-ONLY' : 'central') + '.zip')
+def key = providers.gradleProperty('signingFingerprint').orElse('').get().toUpperCase(Locale.ROOT)
+def home = providers.environmentVariable('GNUPGHOME').orNull
+def repo = providers.gradleProperty('sourceRepository').orNull
+def marker = 'games.pixscape.teavm.gradle.plugin'
+def implementation = "games/pixscape/$module/$release/$module-$release"
+def artifacts = ['.pom', '.module', '.jar', '-sources.jar', '-javadoc.jar'].collect { implementation + it }
+artifacts.add("games/pixscape/teavm/$marker/$release/$marker-${release}.pom".toString())
+def hashes = [md5:'MD5', sha1:'SHA-1', sha256:'SHA-256', sha512:'SHA-512']
+def expected = artifacts.collectMany { path -> (['', '.asc'] + hashes.keySet().collect { '.' + it }).collect { path + it } }
+def require = { condition, message ->
+    if (!condition) throw new GradleException(message.toString())
+}
+def gpg = { List arguments ->
+    providers.exec {
+        commandLine(['gpg', '--no-options', '--homedir', home, '--batch', '--no-auto-key-retrieve'] + arguments)
+    }.standardOutput.asText.get()
+}
+def preflight = tasks.register('checkCentralRelease') {
+    group = 'verification'
+    doLast {
+        require(mode in ['rehearsal', 'release'], 'Specify -PbundleMode=rehearsal or release.')
+        require(release ==~ /[0-9]+\.[0-9]+\.[0-9]+/, 'Central requires a stable release version.')
+        require(repo == 'https://github.com/pixscapegames/pixscape-teavm-gradle', 'Verify the public source repository.')
+        require(!target.exists(), "Destination already exists: $target")
+        require(home && new File(home).isAbsolute() && new File(home).isDirectory(), 'Set GNUPGHOME explicitly.')
+        require(key ==~ /[0-9A-F]{40}/, 'Set signingFingerprint to the full GPG signing fingerprint.')
+        if (!rehearsal) {
+            require(providers.gradleProperty('confirmRelease').orNull == "$module-$release",
+                'Confirm the source tag, metadata and both Central namespaces before signing.')
+        }
+        def listing = gpg(['--with-colons', '--list-secret-keys', key])
+        require(listing.contains(":$key:"), 'Signing key unavailable in the specified GNUPGHOME.')
+        require(listing.contains('TEST-ONLY') == rehearsal, 'Wrong signing identity for this bundle mode.')
+        Files.createDirectories(base.toPath())
+        Files.createDirectory(target.toPath())
+    }
+}
+
+if (mode in ['rehearsal', 'release']) {
+    publishing.repositories.maven {
+        name = 'centralStaging'
+        url = staging
+    }
+}
+def publications = tasks.withType(PublishToMavenRepository).matching { it.name.endsWith('ToCentralStagingRepository') }
+publications.configureEach {
+    dependsOn preflight
+    doFirst {
+        require(preflight.get().state.didWork, 'Central preflight must run before staging.')
+    }
+}
+
+def checkContents = {
+    def main = ['games.pixscape', module, release]
+    def coordinates = { node -> [node.groupId.text(), node.artifactId.text(), node.version.text()] }
+    artifacts.each { path ->
+        def artifact = new File(staging, path)
+        require(artifact.isFile() && artifact.length(), "Missing release artifact: $path")
+        if (path.endsWith('.pom')) {
+            def pom = new XmlSlurper().parse(artifact)
+            def isMarker = path.endsWith("/$marker-${release}.pom")
+            require(coordinates(pom) == (isMarker ? ['games.pixscape.teavm', marker, release] : main),
+                "Unexpected publication coordinates in $path")
+            require(pom.name.text() && pom.description.text() && pom.url.text() == repo &&
+                pom.scm.url.text() == repo && pom.scm.connection.text() == "scm:git:${repo}.git" &&
+                pom.licenses.license.name.text() == 'Apache License, Version 2.0' &&
+                pom.developers.developer.name.text() == 'Laurent', "Invalid publication metadata in $path")
+            def dependencies = pom.dependencies.dependency.collect { coordinates(it) }
+            require(dependencies == (isMarker ? [main] : []), "Unexpected dependencies in $path")
+            if (isMarker) require(pom.packaging.text() == 'pom', 'Expected a POM-only marker.')
+        } else if (path.endsWith('.module')) {
+            def metadata = new JsonSlurper().parse(artifact)
+            require(!metadata.variants.any { it.dependencies }, 'Unexpected plugin runtime dependency.')
+        } else {
+            def type = 'games/pixscape/PixscapeTeaVMPlugin'
+            def entry = path.endsWith('-sources.jar') ? type + '.groovy' :
+                path.endsWith('-javadoc.jar') ? type + '.html' : type + '.class'
+            new ZipFile(artifact).withCloseable { jar ->
+                require(jar.getEntry(entry)?.size > 0 && jar.getEntry('META-INF/LICENSE')?.size > 0,
+                    "Missing documentation, implementation or license in $path")
+                if (entry.endsWith('.class')) {
+                    def descriptor = jar.getEntry('META-INF/gradle-plugins/games.pixscape.teavm.properties')
+                    require(descriptor && jar.getInputStream(descriptor).getText('UTF-8').trim() ==
+                        'implementation-class=games.pixscape.PixscapeTeaVMPlugin', 'Invalid Gradle plugin descriptor.')
+                }
+            }
+        }
+    }
+}
+
+def validate = {
+    checkContents()
+    artifacts.each { path ->
+        def file = new File(staging, path)
+        require(file.isFile() && file.length() > 0, "Missing artifact: $path")
+        hashes.each { ext, algorithm ->
+            def actual = MessageDigest.getInstance(algorithm).digest(file.bytes).encodeHex().toString()
+            def sum = new File(staging, "$path.$ext")
+            require(sum.isFile() && sum.text.trim().equalsIgnoreCase(actual), "Invalid checksum: $sum")
+        }
+        def signature = new File(staging, path + '.asc')
+        require(signature.isFile() && signature.length(), "Missing signature: $path")
+        def status = gpg(['--status-fd', '1', '--verify', signature.absolutePath, file.absolutePath])
+        require(status.contains("VALIDSIG $key "), "Wrong signing key: $path")
+    }
+}
+
+def signFiles = tasks.register('signCentralFiles') {
+    dependsOn preflight, publications
+    doLast {
+        require(preflight.get().state.didWork && publications.size() == 2, 'Expected exactly two fresh publications.')
+        checkContents()
+        artifacts.each { path ->
+            def source = new File(staging, path)
+            require(source.isFile() && source.length(), "Missing release artifact: $path")
+            gpg(['--armor', '--detach-sign', '--local-user', key + '!', '--output', source.absolutePath + '.asc', source.absolutePath])
+        }
+    }
+}
+
+def verifyZip = { File archive ->
+    new ZipFile(archive).withCloseable { zip ->
+        def names = zip.entries().collect { it.name }
+        require(names.sort() == expected.toSorted(), 'Unexpected, missing or duplicate archive entries.')
+        names.each { path ->
+            require(zip.getInputStream(zip.getEntry(path)).bytes == new File(staging, path).bytes,
+                "Archive differs from verified staging: $path")
+        }
+    }
+}
+
+tasks.register('centralBundleZip') {
+    group = 'publishing'
+    description = 'Prepare a signed local Maven bundle. No upload.'
+    dependsOn preflight, signFiles
+    doLast {
+        require(preflight.get().state.didWork, 'Fresh Central preflight required.')
+        validate()
+        require(!output.exists(), "Archive already exists: $output")
+        new ZipOutputStream(Files.newOutputStream(output.toPath(), StandardOpenOption.CREATE_NEW)).withCloseable { zip ->
+            expected.toSorted().each { path ->
+                zip.putNextEntry(new ZipEntry(path))
+                zip.write(new File(staging, path).bytes)
+                zip.closeEntry()
+            }
+        }
+        verifyZip(output)
+        logger.lifecycle("Verified ${expected.size()} entries in $output")
+    }
+}
+
+tasks.register('verifyCentralBundle') {
+    group = 'verification'
+    description = 'Check an existing bundle against its staging area and signing fingerprint.'
+    doLast {
+        require(mode in ['rehearsal', 'release'] && home && key && output.isFile(), 'Specify the existing bundle, GNUPGHOME and signing fingerprint.')
+        validate()
+        verifyZip(output)
+    }
+}
